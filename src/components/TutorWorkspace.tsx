@@ -1,15 +1,21 @@
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
-import { Alert, Button, Input } from "antd";
+import { Alert, Button, Input, message, Tooltip } from "antd";
 import {
+  AudioMutedOutlined,
+  AudioOutlined,
   CheckCircleOutlined,
   EyeOutlined,
   MinusCircleOutlined,
   ReloadOutlined,
   SendOutlined,
+  SoundOutlined,
+  StopOutlined,
 } from "@ant-design/icons";
+import { useVoiceTutor } from "@/hooks/useVoiceTutor";
 import { EVALUATION_CHECKPOINTS } from "@/lib/conceptCard";
+import type { TutorLanguage } from "@/lib/prompts";
 import {
   MAX_HINTS,
   MAX_TURNS,
@@ -20,6 +26,7 @@ import {
 
 interface TutorWorkspaceProps {
   sessionState: TutorSessionState;
+  language: TutorLanguage;
   isLoading: boolean;
   errorMessage: string | null;
   onSubmitTurn: (message: string) => Promise<void>;
@@ -33,39 +40,39 @@ const ACTION_BADGE_MAP: Record<
 > = {
   CORRECT: {
     label: "Verified",
-    color: "#065F46",
-    bg: "#ECFDF5",
-    border: "#A7F3D0",
+    color: "#0F172A",
+    bg: "#FCE59A",
+    border: "#FFD758",
   },
   CLARIFICATION: {
     label: "Clarification",
-    color: "#374151",
-    bg: "#F3F4F6",
-    border: "#D1D5DB",
+    color: "#0F172A",
+    bg: "#EFF9FC",
+    border: "#2BBBD7",
   },
   HINT_1: {
     label: "Hint 1",
-    color: "#92400E",
-    bg: "#FFFBEB",
-    border: "#FDE68A",
+    color: "#0F172A",
+    bg: "#FCE59A",
+    border: "#FFD758",
   },
   HINT_2: {
     label: "Hint 2",
-    color: "#92400E",
-    bg: "#FFFBEB",
-    border: "#FDE68A",
+    color: "#0F172A",
+    bg: "#FFD758",
+    border: "#EAB308",
   },
   REDIRECT: {
     label: "Redirect",
-    color: "#374151",
-    bg: "#F3F4F6",
-    border: "#D1D5DB",
+    color: "#334155",
+    bg: "#F1F5F9",
+    border: "#CBD5E1",
   },
   SHOW_SOLUTION: {
-    label: "Reference Solution",
-    color: "#374151",
-    bg: "#F3F4F6",
-    border: "#D1D5DB",
+    label: "Solution Revealed",
+    color: "#0F172A",
+    bg: "#EFF9FC",
+    border: "#218DAE",
   },
 };
 
@@ -74,24 +81,25 @@ const SUMMARY_BADGE_MAP: Record<
   { color: string; bg: string; border: string }
 > = {
   "Demonstrated Understanding": {
-    color: "#065F46",
-    bg: "#ECFDF5",
-    border: "#A7F3D0",
+    color: "#0F172A",
+    bg: "#FFD758",
+    border: "#EAB308",
   },
   Developing: {
-    color: "#92400E",
-    bg: "#FFFBEB",
-    border: "#FDE68A",
+    color: "#0F172A",
+    bg: "#FCE59A",
+    border: "#FFD758",
   },
   "Getting Started": {
-    color: "#374151",
-    bg: "#F3F4F6",
-    border: "#D1D5DB",
+    color: "#0F172A",
+    bg: "#EFF9FC",
+    border: "#2BBBD7",
   },
 };
 
 export default function TutorWorkspace({
   sessionState,
+  language,
   isLoading,
   errorMessage,
   onSubmitTurn,
@@ -99,23 +107,83 @@ export default function TutorWorkspace({
   onResetRun,
 }: TutorWorkspaceProps) {
   const [draft, setDraft] = useState("");
+  const [messageApi, messageContextHolder] = message.useMessage();
+
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
+  const summaryCardRef = useRef<HTMLDivElement | null>(null);
+  const lastSpokenIdRef = useRef<string | null>(null);
 
+  const {
+    ttsSupported,
+    sttSupported,
+    autoSpeak,
+    isListening,
+    micError,
+    speakingMessageId,
+    speak,
+    stopSpeech,
+    toggleAutoSpeak,
+    toggleListening,
+    stopListening,
+  } = useVoiceTutor({
+    language,
+    messageApi,
+    onTranscriptChange: setDraft,
+  });
+
+  // Scroll cleanly into view on new messages or run completion
   useEffect(() => {
-    transcriptEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [sessionState.history.length, sessionState.isComplete]);
+    if (sessionState.isComplete && sessionState.summary) {
+      summaryCardRef.current?.scrollIntoView({
+        behavior: "smooth",
+        block: "nearest",
+      });
+    } else {
+      transcriptEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    }
+  }, [sessionState.history.length, sessionState.isComplete, sessionState.summary]);
 
+  // Clear draft and speech state on run reset
   useEffect(() => {
     if (sessionState.turnCount === 0 && sessionState.history.length === 0) {
       setDraft("");
+      lastSpokenIdRef.current = null;
+      stopSpeech();
+      stopListening();
     }
-  }, [sessionState.turnCount, sessionState.history.length]);
+  }, [sessionState.turnCount, sessionState.history.length, stopSpeech, stopListening]);
+
+  // Auto-speak latest tutor message when Tutor Voice: ON
+  useEffect(() => {
+    if (!autoSpeak || !ttsSupported) return;
+    const latestTutor = [...sessionState.history]
+      .reverse()
+      .find((m) => m.role === "tutor");
+    if (latestTutor && latestTutor.id !== lastSpokenIdRef.current) {
+      lastSpokenIdRef.current = latestTutor.id;
+      speak(latestTutor.content, latestTutor.id);
+    }
+  }, [autoSpeak, ttsSupported, sessionState.history, speak]);
 
   const handleSend = async () => {
     if (sessionState.isComplete || isLoading) return;
+    stopSpeech();
+    stopListening();
     const text = draft;
     setDraft("");
     await onSubmitTurn(text);
+  };
+
+  const handleShowSolutionClick = async () => {
+    stopSpeech();
+    stopListening();
+    await onShowSolution();
+  };
+
+  const handleResetClick = () => {
+    stopSpeech();
+    stopListening();
+    onResetRun();
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -136,11 +204,13 @@ export default function TutorWorkspace({
         gap: 16,
       }}
     >
+      {messageContextHolder}
+
       {/* Telemetry Bar */}
       <div
         style={{
           background: "#FFFFFF",
-          border: "1px solid #E5E7EB",
+          border: "1px solid #E2E8F0",
           borderRadius: 8,
           padding: "12px 16px",
           display: "flex",
@@ -152,48 +222,53 @@ export default function TutorWorkspace({
       >
         <div
           className="mono"
+          role="status"
+          aria-label="Run telemetry"
           style={{
             display: "flex",
             flexWrap: "wrap",
             alignItems: "center",
-            gap: 10,
+            gap: 8,
             fontSize: 12.5,
           }}
         >
           <span
+            aria-label={`Turn ${sessionState.turnCount} of ${MAX_TURNS}`}
             style={{
               padding: "4px 10px",
               borderRadius: 6,
-              background: "#F3F4F6",
-              border: "1px solid #E5E7EB",
-              color: "#111827",
+              background: "#EFF9FC",
+              border: "1px solid #2BBBD7",
+              color: "#0F172A",
               fontWeight: 600,
             }}
           >
             Turn {sessionState.turnCount}/{MAX_TURNS}
           </span>
           <span
+            aria-label={`Hints used ${sessionState.hintsUsed} of ${MAX_HINTS}`}
             style={{
               padding: "4px 10px",
               borderRadius: 6,
               background:
-                sessionState.hintsUsed > 0 ? "#FFFBEB" : "#F3F4F6",
+                sessionState.hintsUsed > 0 ? "#FCE59A" : "#F8FAFC",
               border: `1px solid ${
-                sessionState.hintsUsed > 0 ? "#FDE68A" : "#E5E7EB"
+                sessionState.hintsUsed > 0 ? "#FFD758" : "#E2E8F0"
               }`,
-              color: sessionState.hintsUsed > 0 ? "#92400E" : "#374151",
+              color: "#0F172A",
               fontWeight: 600,
             }}
           >
             Hints Used: {sessionState.hintsUsed}/{MAX_HINTS}
           </span>
           <span
+            aria-label={`Clarification ${sessionState.clarificationUsed ? "Used" : "Available"}`}
             style={{
               padding: "4px 10px",
               borderRadius: 6,
-              background: "#F3F4F6",
-              border: "1px solid #E5E7EB",
-              color: "#374151",
+              background: "#F8FAFC",
+              border: "1px solid #E2E8F0",
+              color: "#334155",
               fontWeight: 500,
             }}
           >
@@ -205,9 +280,9 @@ export default function TutorWorkspace({
               style={{
                 padding: "4px 10px",
                 borderRadius: 6,
-                background: "#FFFBEB",
-                border: "1px solid #FDE68A",
-                color: "#92400E",
+                background: "#FCE59A",
+                border: "1px solid #FFD758",
+                color: "#0F172A",
                 fontWeight: 600,
               }}
             >
@@ -216,14 +291,32 @@ export default function TutorWorkspace({
           )}
         </div>
 
-        <Button
-          size="small"
-          icon={<ReloadOutlined />}
-          onClick={onResetRun}
-          disabled={isLoading}
-        >
-          Start New Run
-        </Button>
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          {ttsSupported && (
+            <Button
+              size="small"
+              icon={autoSpeak ? <SoundOutlined /> : <AudioMutedOutlined />}
+              type={autoSpeak ? "primary" : "default"}
+              onClick={toggleAutoSpeak}
+              aria-pressed={autoSpeak}
+              aria-label={
+                autoSpeak
+                  ? "Mute automatic tutor voice"
+                  : "Enable automatic tutor voice"
+              }
+            >
+              {autoSpeak ? "Tutor Voice: ON" : "Tutor Voice: OFF"}
+            </Button>
+          )}
+          <Button
+            size="small"
+            icon={<ReloadOutlined />}
+            onClick={handleResetClick}
+            disabled={isLoading}
+          >
+            Start New Run
+          </Button>
+        </div>
       </div>
 
       {errorMessage && (
@@ -239,7 +332,7 @@ export default function TutorWorkspace({
       <div
         style={{
           background: "#FFFFFF",
-          border: "1px solid #E5E7EB",
+          border: "1px solid #E2E8F0",
           borderRadius: 8,
           display: "flex",
           flexDirection: "column",
@@ -249,7 +342,7 @@ export default function TutorWorkspace({
         <div
           style={{
             padding: "12px 16px",
-            borderBottom: "1px solid #E5E7EB",
+            borderBottom: "1px solid #E2E8F0",
             display: "flex",
             justifyContent: "space-between",
             alignItems: "center",
@@ -259,12 +352,12 @@ export default function TutorWorkspace({
             style={{
               fontSize: 13,
               fontWeight: 600,
-              color: "#111827",
+              color: "#0F172A",
             }}
           >
             Tutoring Transcript
           </span>
-          <span style={{ fontSize: 12, color: "#4B5563" }}>
+          <span style={{ fontSize: 12, color: "#334155" }}>
             {sessionState.isComplete
               ? "Run Complete"
               : "Up to 3 learner turns per run"}
@@ -286,22 +379,24 @@ export default function TutorWorkspace({
             <div
               style={{
                 padding: "24px 16px",
-                border: "1px dashed #D1D5DB",
+                border: "1px dashed #2BBBD7",
                 borderRadius: 6,
-                background: "#FAFAFA",
-                color: "#4B5563",
+                background: "#F8FAFC",
+                color: "#334155",
                 fontSize: 13.5,
                 lineHeight: 1.6,
               }}
             >
-              <strong style={{ color: "#111827", display: "block", marginBottom: 4 }}>
+              <strong
+                style={{ color: "#0F172A", display: "block", marginBottom: 4 }}
+              >
                 Ready when you are.
               </strong>
-              Write your explanation for how Binary Search locates{" "}
+              Write or speak your explanation for how Binary Search locates{" "}
               <code className="mono">31</code> in the sorted array on the left.
-              Cover why the array must be sorted, the{" "}
-              <code className="mono">mid</code> formula, half elimination, each
-              iteration&apos;s boundary updates, and termination.
+              Cover initial bounds, each <code className="mono">mid</code>{" "}
+              iteration, boundary updates, final index, and middle element
+              count.
             </div>
           ) : (
             sessionState.history.map((msg) => {
@@ -309,10 +404,12 @@ export default function TutorWorkspace({
               const badge = msg.actionType
                 ? ACTION_BADGE_MAP[msg.actionType]
                 : null;
+              const isSpeakingThis = speakingMessageId === msg.id;
 
               return (
                 <div
                   key={msg.id}
+                  className="animate-message-enter"
                   style={{
                     display: "flex",
                     flexDirection: "column",
@@ -323,11 +420,11 @@ export default function TutorWorkspace({
                     style={{
                       maxWidth: "88%",
                       width: isLearner ? "auto" : "100%",
-                      background: isLearner ? "#F3F4F6" : "#FFFFFF",
-                      border: `1px solid ${isLearner ? "#D1D5DB" : "#E5E7EB"}`,
+                      background: isLearner ? "#F8FAFC" : "#FFFFFF",
+                      border: `1px solid ${isLearner ? "#CBD5E1" : "#E2E8F0"}`,
                       borderLeft: isLearner
-                        ? "1px solid #D1D5DB"
-                        : "3px solid #1E3A8A",
+                        ? "1px solid #CBD5E1"
+                        : "3px solid #218DAE",
                       borderRadius: 8,
                       padding: "10px 14px",
                     }}
@@ -347,7 +444,7 @@ export default function TutorWorkspace({
                         style={{
                           fontSize: 11,
                           fontWeight: 600,
-                          color: isLearner ? "#374151" : "#1E3A8A",
+                          color: isLearner ? "#334155" : "#218DAE",
                           textTransform: "uppercase",
                           letterSpacing: "0.04em",
                         }}
@@ -357,7 +454,14 @@ export default function TutorWorkspace({
                           : "Socratic Tutor"}
                       </span>
 
-                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 6,
+                          flexWrap: "wrap",
+                        }}
+                      >
                         {badge && (
                           <span
                             className="mono"
@@ -382,13 +486,44 @@ export default function TutorWorkspace({
                               fontWeight: 600,
                               padding: "1px 7px",
                               borderRadius: 4,
-                              color: "#92400E",
-                              background: "#FFFBEB",
-                              border: "1px solid #FDE68A",
+                              color: "#0F172A",
+                              background: "#FCE59A",
+                              border: "1px solid #FFD758",
                             }}
                           >
                             Rule-Based Fallback
                           </span>
+                        )}
+                        {!isLearner && ttsSupported && (
+                          <Tooltip
+                            title={
+                              isSpeakingThis ? "Stop reading" : "Read aloud"
+                            }
+                          >
+                            <Button
+                              size="small"
+                              type="text"
+                              icon={
+                                isSpeakingThis ? (
+                                  <StopOutlined style={{ color: "#218DAE" }} />
+                                ) : (
+                                  <SoundOutlined style={{ color: "#334155" }} />
+                                )
+                              }
+                              onClick={() => {
+                                if (isSpeakingThis) {
+                                  stopSpeech();
+                                } else {
+                                  speak(msg.content, msg.id);
+                                }
+                              }}
+                              aria-label={
+                                isSpeakingThis
+                                  ? "Stop reading tutor message"
+                                  : "Read tutor message aloud"
+                              }
+                            />
+                          </Tooltip>
                         )}
                       </div>
                     </div>
@@ -397,7 +532,7 @@ export default function TutorWorkspace({
                       style={{
                         fontSize: 13.5,
                         lineHeight: 1.6,
-                        color: "#111827",
+                        color: "#0F172A",
                         whiteSpace: "pre-wrap",
                       }}
                     >
@@ -415,8 +550,8 @@ export default function TutorWorkspace({
         <div
           style={{
             padding: 16,
-            borderTop: "1px solid #E5E7EB",
-            background: "#FAFAFA",
+            borderTop: "1px solid #E2E8F0",
+            background: "#F8FAFC",
             borderBottomLeftRadius: 8,
             borderBottomRightRadius: 8,
             display: "flex",
@@ -424,19 +559,76 @@ export default function TutorWorkspace({
             gap: 10,
           }}
         >
-          <Input.TextArea
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            onKeyDown={handleKeyDown}
-            disabled={sessionState.isComplete || isLoading}
-            autoSize={{ minRows: 3, maxRows: 6 }}
-            placeholder={
-              sessionState.isComplete
-                ? "This run has ended. Click 'Start New Run' to begin another attempt."
-                : "Explain the sorted precondition, mid calculation, boundary updates across iterations, and termination..."
-            }
-            aria-label="Learner explanation input"
-          />
+          <div style={{ position: "relative" }}>
+            <Input.TextArea
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={handleKeyDown}
+              disabled={sessionState.isComplete || isLoading}
+              autoSize={{ minRows: 3, maxRows: 6 }}
+              placeholder={
+                sessionState.isComplete
+                  ? "This run has ended. Click 'Start New Run' to begin another attempt."
+                  : isListening
+                    ? "Listening... speak your Binary Search explanation."
+                    : "Explain initial low/high, each mid iteration, boundary updates, final index, and middle elements inspected..."
+              }
+              aria-label="Learner explanation input"
+              style={{
+                paddingRight: 48,
+                borderColor: isListening ? "#2BBBD7" : undefined,
+              }}
+            />
+
+            <Tooltip
+              title={
+                !sttSupported
+                  ? "Voice input not supported in this browser"
+                  : isListening
+                    ? "Stop microphone dictation"
+                    : "Start microphone dictation"
+              }
+            >
+              <Button
+                shape="circle"
+                size="middle"
+                type={isListening ? "primary" : "default"}
+                className={isListening ? "mic-recording-active" : undefined}
+                icon={isListening ? <StopOutlined /> : <AudioOutlined />}
+                disabled={sessionState.isComplete || isLoading}
+                onClick={() => toggleListening(draft)}
+                aria-pressed={isListening}
+                aria-label={
+                  isListening ? "Stop microphone" : "Start microphone"
+                }
+                style={{
+                  position: "absolute",
+                  right: 10,
+                  bottom: 10,
+                  borderColor: isListening ? "#218DAE" : "#2BBBD7",
+                  background: isListening ? "#218DAE" : "#EFF9FC",
+                  color: isListening ? "#FFFFFF" : "#166D89",
+                  transition: "all 250ms cubic-bezier(0.22, 1, 0.36, 1)",
+                }}
+              />
+            </Tooltip>
+          </div>
+
+          {micError && (
+            <div
+              role="alert"
+              style={{
+                fontSize: 12,
+                color: "#991B1B",
+                background: "#FEF2F2",
+                border: "1px solid #FECACA",
+                borderRadius: 6,
+                padding: "5px 10px",
+              }}
+            >
+              {micError}
+            </div>
+          )}
 
           <div
             style={{
@@ -447,15 +639,46 @@ export default function TutorWorkspace({
               gap: 10,
             }}
           >
-            <span style={{ fontSize: 12, color: "#4B5563" }}>
-              Press <code className="mono">Enter</code> to submit,{" "}
-              <code className="mono">Shift+Enter</code> for a new line.
-            </span>
+            <div
+              style={{ display: "flex", alignItems: "center", gap: 10 }}
+              aria-live="polite"
+            >
+              {isListening ? (
+                <span
+                  className="mono"
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 8,
+                    fontSize: 12,
+                    fontWeight: 600,
+                    color: "#0F172A",
+                    background: "#EFF9FC",
+                    border: "1px solid #2BBBD7",
+                    borderRadius: 6,
+                    padding: "3px 10px",
+                  }}
+                >
+                  <span className="voice-wave" aria-hidden="true">
+                    <span className="voice-wave-bar" />
+                    <span className="voice-wave-bar" />
+                    <span className="voice-wave-bar" />
+                    <span className="voice-wave-bar" />
+                  </span>
+                  Recording... ({language === "hi" ? "hi-IN" : "en-IN"})
+                </span>
+              ) : (
+                <span style={{ fontSize: 12, color: "#334155" }}>
+                  Press <code className="mono">Enter</code> to submit,{" "}
+                  <code className="mono">Shift+Enter</code> for a new line.
+                </span>
+              )}
+            </div>
 
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
               <Button
                 icon={<EyeOutlined />}
-                onClick={() => void onShowSolution()}
+                onClick={() => void handleShowSolutionClick()}
                 disabled={sessionState.isComplete || isLoading}
               >
                 Show Solution
@@ -477,10 +700,13 @@ export default function TutorWorkspace({
       {/* Understanding Summary Card (Displayed at Run End) */}
       {sessionState.isComplete && sessionState.summary && (
         <div
+          ref={summaryCardRef}
+          className="animate-panel-enter"
           aria-label="Understanding Summary Card"
           style={{
             background: "#FFFFFF",
-            border: "1px solid #E5E7EB",
+            border: "1px solid #E2E8F0",
+            borderTop: "3px solid #218DAE",
             borderRadius: 8,
             padding: 20,
             display: "flex",
@@ -495,7 +721,7 @@ export default function TutorWorkspace({
               alignItems: "center",
               flexWrap: "wrap",
               gap: 12,
-              borderBottom: "1px solid #E5E7EB",
+              borderBottom: "1px solid #E2E8F0",
               paddingBottom: 12,
             }}
           >
@@ -506,7 +732,7 @@ export default function TutorWorkspace({
                   fontWeight: 600,
                   textTransform: "uppercase",
                   letterSpacing: "0.06em",
-                  color: "#4B5563",
+                  color: "#218DAE",
                   marginBottom: 4,
                 }}
               >
@@ -517,7 +743,7 @@ export default function TutorWorkspace({
                   margin: 0,
                   fontSize: 17,
                   fontWeight: 600,
-                  color: "#111827",
+                  color: "#0F172A",
                 }}
               >
                 Understanding Summary
@@ -546,7 +772,7 @@ export default function TutorWorkspace({
               margin: 0,
               fontSize: 13.5,
               lineHeight: 1.55,
-              color: "#374151",
+              color: "#334155",
             }}
           >
             {sessionState.summary.explanation}
@@ -559,14 +785,14 @@ export default function TutorWorkspace({
                 margin: "0 0 8px 0",
                 fontSize: 13,
                 fontWeight: 600,
-                color: "#111827",
+                color: "#0F172A",
               }}
             >
               5-Checkpoint Evidence Rubric
             </h4>
             <div
               style={{
-                border: "1px solid #E5E7EB",
+                border: "1px solid #E2E8F0",
                 borderRadius: 6,
                 overflow: "hidden",
               }}
@@ -582,8 +808,10 @@ export default function TutorWorkspace({
                       alignItems: "center",
                       gap: 12,
                       padding: "9px 12px",
-                      borderTop: idx === 0 ? "none" : "1px solid #E5E7EB",
-                      background: demonstrated ? "#FFFFFF" : "#FAFAFA",
+                      borderTop: idx === 0 ? "none" : "1px solid #E2E8F0",
+                      background: demonstrated ? "#FFFFFF" : "#F8FAFC",
+                      transition:
+                        "background-color 420ms cubic-bezier(0.22, 1, 0.36, 1)",
                     }}
                   >
                     <div>
@@ -591,12 +819,12 @@ export default function TutorWorkspace({
                         style={{
                           fontSize: 13,
                           fontWeight: 600,
-                          color: "#111827",
+                          color: "#0F172A",
                         }}
                       >
                         {cp.label}
                       </div>
-                      <div style={{ fontSize: 12, color: "#4B5563" }}>
+                      <div style={{ fontSize: 12, color: "#334155" }}>
                         {cp.description}
                       </div>
                     </div>
@@ -612,21 +840,21 @@ export default function TutorWorkspace({
                         padding: "3px 8px",
                         borderRadius: 4,
                         whiteSpace: "nowrap",
-                        color: demonstrated ? "#065F46" : "#374151",
-                        background: demonstrated ? "#ECFDF5" : "#F3F4F6",
+                        color: "#0F172A",
+                        background: demonstrated ? "#FCE59A" : "#F1F5F9",
                         border: `1px solid ${
-                          demonstrated ? "#A7F3D0" : "#E5E7EB"
+                          demonstrated ? "#FFD758" : "#E2E8F0"
                         }`,
                       }}
                     >
                       {demonstrated ? (
                         <>
-                          <CheckCircleOutlined />
+                          <CheckCircleOutlined style={{ color: "#218DAE" }} />
                           Demonstrated
                         </>
                       ) : (
                         <>
-                          <MinusCircleOutlined />
+                          <MinusCircleOutlined style={{ color: "#64748B" }} />
                           Not Demonstrated
                         </>
                       )}
@@ -640,8 +868,8 @@ export default function TutorWorkspace({
           {/* Next Step Recommendation */}
           <div
             style={{
-              background: "#F9FAFB",
-              border: "1px solid #E5E7EB",
+              background: "#EFF9FC",
+              border: "1px solid #2BBBD7",
               borderRadius: 6,
               padding: "10px 12px",
             }}
@@ -652,7 +880,7 @@ export default function TutorWorkspace({
                 fontWeight: 600,
                 textTransform: "uppercase",
                 letterSpacing: "0.05em",
-                color: "#1E3A8A",
+                color: "#218DAE",
                 marginBottom: 4,
               }}
             >
@@ -661,7 +889,7 @@ export default function TutorWorkspace({
             <div
               style={{
                 fontSize: 13,
-                color: "#111827",
+                color: "#0F172A",
                 lineHeight: 1.5,
               }}
             >
@@ -673,7 +901,7 @@ export default function TutorWorkspace({
             <Button
               type="primary"
               icon={<ReloadOutlined />}
-              onClick={onResetRun}
+              onClick={handleResetClick}
             >
               Start New Run
             </Button>

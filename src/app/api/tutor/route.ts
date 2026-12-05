@@ -1,26 +1,30 @@
 import { GoogleGenAI } from "@google/genai";
 import { NextRequest, NextResponse } from "next/server";
 import {
+  getLanguageInstruction,
   SYSTEM_PROMPT,
   TUTOR_RESPONSE_SCHEMA,
   wrapLearnerInput,
+  type TutorLanguage,
 } from "@/lib/prompts";
 import {
-  createInitialSessionState,
   detectPreCheckIntent,
   evaluateWithRuleBasedFallback,
   getAllowedActions,
   MAX_HINTS,
   MAX_TURNS,
+  sanitizeCheckpoints,
+  sanitizeSessionState,
   stepSession,
-  type CheckpointAssessment,
   type LLMClassification,
   type ModelEvaluation,
   type TutorSessionState,
 } from "@/lib/stateMachine";
 
-export const PRIMARY_GEMINI_MODEL = "gemini-3.8-flash";
-export const SECONDARY_GEMINI_MODEL = "gemini-3.5-flash-lite";
+export const PRIMARY_GEMINI_MODEL = "gemini-2.5-flash";
+export const SECONDARY_GEMINI_MODEL = "gemini-2.0-flash";
+const MAX_INPUT_CHARS = 4000;
+const MODEL_TIMEOUT_MS = 6000;
 
 type SchemaClassification =
   | "CORRECT"
@@ -60,56 +64,17 @@ function mapClassification(
   }
 }
 
-function sanitizeCheckpoints(raw: unknown): CheckpointAssessment {
-  const obj = (raw && typeof raw === "object" ? raw : {}) as Record<
-    string,
-    unknown
-  >;
-  return {
-    sortedInput: Boolean(obj.sorted_input ?? obj.sortedInput),
-    midCalculation: Boolean(obj.mid_calculation ?? obj.midCalculation),
-    halfElimination: Boolean(obj.half_elimination ?? obj.halfElimination),
-    boundaryUpdates: Boolean(obj.boundary_updates ?? obj.boundaryUpdates),
-    termination: Boolean(obj.termination),
-  };
-}
-
-function sanitizeSessionState(raw: unknown): TutorSessionState {
-  if (!raw || typeof raw !== "object") {
-    return createInitialSessionState();
+function normalizeLanguage(raw: unknown): TutorLanguage {
+  if (raw === "hi" || raw === "hinglish" || raw === "en") {
+    return raw;
   }
-  const s = raw as Record<string, unknown>;
-  const turnCount =
-    typeof s.turnCount === "number" && Number.isFinite(s.turnCount)
-      ? Math.max(0, Math.min(MAX_TURNS, Math.floor(s.turnCount)))
-      : 0;
-  const hintsUsed =
-    typeof s.hintsUsed === "number" && Number.isFinite(s.hintsUsed)
-      ? Math.max(0, Math.min(MAX_HINTS, Math.floor(s.hintsUsed)))
-      : 0;
-  const clarificationUsed = Boolean(s.clarificationUsed);
-  const isComplete = Boolean(s.isComplete) || turnCount >= MAX_TURNS;
-  const history = Array.isArray(s.history) ? s.history : [];
-  const checkpoints = sanitizeCheckpoints(s.checkpoints);
-  const summary =
-    s.summary && typeof s.summary === "object"
-      ? (s.summary as TutorSessionState["summary"])
-      : null;
-
-  return {
-    turnCount,
-    hintsUsed,
-    clarificationUsed,
-    isComplete,
-    history,
-    checkpoints,
-    summary,
-  };
+  return "en";
 }
 
 function buildGeminiContents(
   state: TutorSessionState,
-  learnerInput: string
+  learnerInput: string,
+  language: TutorLanguage
 ): string {
   const nextTurn = state.turnCount + 1;
   const allowedActions = getAllowedActions(state);
@@ -126,6 +91,7 @@ function buildGeminiContents(
     `- Turn number: ${nextTurn} of ${MAX_TURNS}`,
     `- Hints used so far: ${state.hintsUsed} of ${MAX_HINTS}`,
     `- Clarification used: ${state.clarificationUsed}`,
+    `- Preferred language: ${language}`,
     `- ALLOWED_ACTIONS: [${allowedActions.join(", ")}]`,
     `- Previously demonstrated checkpoints: ${JSON.stringify(state.checkpoints)}`,
     ``,
@@ -168,8 +134,31 @@ function parseModelEvaluation(
   };
 }
 
+async function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  label: string
+): Promise<T> {
+  let timerId: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timerId = setTimeout(() => {
+          reject(new Error(`${label} timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timerId !== undefined) {
+      clearTimeout(timerId);
+    }
+  }
+}
+
 async function callGeminiWithFallback(
-  contents: string
+  contents: string,
+  language: TutorLanguage
 ): Promise<ModelEvaluation | null> {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey || apiKey === "your_gemini_api_key_here") {
@@ -178,19 +167,28 @@ async function callGeminiWithFallback(
 
   const ai = new GoogleGenAI({ apiKey });
   const models = [PRIMARY_GEMINI_MODEL, SECONDARY_GEMINI_MODEL];
+  const systemInstruction = `${SYSTEM_PROMPT}\n${getLanguageInstruction(language)}`;
 
   for (const model of models) {
     try {
-      const response = await ai.models.generateContent({
-        model,
-        contents,
-        config: {
-          systemInstruction: SYSTEM_PROMPT,
-          responseMimeType: "application/json",
-          responseSchema: TUTOR_RESPONSE_SCHEMA,
-          temperature: 0.2,
-        },
-      });
+      const response = await withTimeout(
+        ai.models.generateContent({
+          model,
+          contents,
+          config: {
+            systemInstruction,
+            responseMimeType: "application/json",
+            responseSchema: TUTOR_RESPONSE_SCHEMA,
+            temperature: 0.1,
+            maxOutputTokens: 450,
+            ...(model.startsWith("gemini-2.5")
+              ? { thinkingConfig: { thinkingBudget: 0 } }
+              : {}),
+          },
+        }),
+        MODEL_TIMEOUT_MS,
+        `Model ${model}`
+      );
       if (response.text) {
         const parsed = JSON.parse(response.text) as Record<string, unknown>;
         return parseModelEvaluation(parsed);
@@ -205,10 +203,11 @@ async function callGeminiWithFallback(
 
 async function evaluateWithGemini(
   state: TutorSessionState,
-  learnerInput: string
+  learnerInput: string,
+  language: TutorLanguage
 ): Promise<ModelEvaluation> {
-  const contents = buildGeminiContents(state, learnerInput);
-  const geminiResult = await callGeminiWithFallback(contents);
+  const contents = buildGeminiContents(state, learnerInput, language);
+  const geminiResult = await callGeminiWithFallback(contents, language);
   if (geminiResult) {
     return geminiResult;
   }
@@ -221,10 +220,13 @@ export async function POST(request: NextRequest) {
       message?: unknown;
       sessionState?: unknown;
       showSolution?: unknown;
+      language?: unknown;
     };
 
-    const message = typeof body.message === "string" ? body.message : "";
+    const rawMessage = typeof body.message === "string" ? body.message : "";
+    const message = rawMessage.slice(0, MAX_INPUT_CHARS);
     const showSolution = Boolean(body.showSolution);
+    const language = normalizeLanguage(body.language);
     const sessionState = sanitizeSessionState(body.sessionState);
 
     if (sessionState.isComplete || sessionState.turnCount >= MAX_TURNS) {
@@ -242,20 +244,28 @@ export async function POST(request: NextRequest) {
     }
 
     const preCheck = detectPreCheckIntent(message, { showSolution });
-    if (preCheck !== null) {
-      const result = stepSession(sessionState, message, undefined, {
-        showSolution,
-      });
-      return NextResponse.json(result, { status: 200 });
-    }
+    const result =
+      preCheck !== null
+        ? stepSession(sessionState, message, undefined, { showSolution })
+        : stepSession(
+            sessionState,
+            message,
+            await (async () => {
+              const evaluation = await evaluateWithGemini(
+                sessionState,
+                message,
+                language
+              );
+              return () => evaluation;
+            })(),
+            { showSolution }
+          );
 
-    const evaluation = await evaluateWithGemini(sessionState, message);
-    const result = stepSession(
-      sessionState,
-      message,
-      () => evaluation,
-      { showSolution }
-    );
+    // Belt-and-suspenders guard: Turn 3 non-CORRECT run completion must always reveal solution
+    if (result.state.isComplete && result.actionType !== "CORRECT") {
+      result.actionType = "SHOW_SOLUTION";
+      result.action_taken = "REVEAL_SOLUTION";
+    }
 
     return NextResponse.json(result, { status: 200 });
   } catch (error) {

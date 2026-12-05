@@ -88,6 +88,7 @@ export interface TurnResult {
   error?: string;
   state: TutorSessionState;
   actionType?: TutorActionType;
+  action_taken?: PromptAllowedAction;
   reply?: string;
   isFallback: boolean;
   summary: RunSummary | null;
@@ -112,6 +113,53 @@ export function createInitialSessionState(): TutorSessionState {
     history: [],
     checkpoints: createEmptyCheckpoints(),
     summary: null,
+  };
+}
+
+export function sanitizeCheckpoints(raw: unknown): CheckpointAssessment {
+  const obj = (raw && typeof raw === "object" ? raw : {}) as Record<
+    string,
+    unknown
+  >;
+  return {
+    sortedInput: Boolean(obj.sorted_input ?? obj.sortedInput),
+    midCalculation: Boolean(obj.mid_calculation ?? obj.midCalculation),
+    halfElimination: Boolean(obj.half_elimination ?? obj.halfElimination),
+    boundaryUpdates: Boolean(obj.boundary_updates ?? obj.boundaryUpdates),
+    termination: Boolean(obj.termination),
+  };
+}
+
+export function sanitizeSessionState(raw: unknown): TutorSessionState {
+  if (!raw || typeof raw !== "object") {
+    return createInitialSessionState();
+  }
+  const s = raw as Record<string, unknown>;
+  const turnCount =
+    typeof s.turnCount === "number" && Number.isFinite(s.turnCount)
+      ? Math.max(0, Math.min(MAX_TURNS, Math.floor(s.turnCount)))
+      : 0;
+  const hintsUsed =
+    typeof s.hintsUsed === "number" && Number.isFinite(s.hintsUsed)
+      ? Math.max(0, Math.min(MAX_HINTS, Math.floor(s.hintsUsed)))
+      : 0;
+  const clarificationUsed = Boolean(s.clarificationUsed);
+  const isComplete = Boolean(s.isComplete) || turnCount >= MAX_TURNS;
+  const history = Array.isArray(s.history) ? s.history : [];
+  const checkpoints = sanitizeCheckpoints(s.checkpoints);
+  const summary =
+    s.summary && typeof s.summary === "object"
+      ? (s.summary as TutorSessionState["summary"])
+      : null;
+
+  return {
+    turnCount,
+    hintsUsed,
+    clarificationUsed,
+    isComplete,
+    history,
+    checkpoints,
+    summary,
   };
 }
 
@@ -140,7 +188,7 @@ export function getAllowedActions(
 ): PromptAllowedAction[] {
   const nextTurn = state.turnCount + 1;
   if (nextTurn >= MAX_TURNS) {
-    return ["SUMMARY", "REDIRECT", "REVEAL_SOLUTION"];
+    return ["SUMMARY", "REVEAL_SOLUTION"];
   }
   if (nextTurn === 1) {
     return ["SUMMARY", "CLARIFY", "HINT_1", "REDIRECT", "REVEAL_SOLUTION"];
@@ -150,6 +198,21 @@ export function getAllowedActions(
     return ["SUMMARY", "HINT_1", "REDIRECT", "REVEAL_SOLUTION"];
   }
   return ["SUMMARY", "HINT_2", "REDIRECT", "REVEAL_SOLUTION"];
+}
+
+function toPromptAction(actionType: TutorActionType): PromptAllowedAction {
+  switch (actionType) {
+    case "CORRECT":
+      return "SUMMARY";
+    case "CLARIFICATION":
+      return "CLARIFY";
+    case "SHOW_SOLUTION":
+      return "REVEAL_SOLUTION";
+    case "HINT_1":
+    case "HINT_2":
+    case "REDIRECT":
+      return actionType;
+  }
 }
 
 const SHOW_SOLUTION_PATTERNS: readonly RegExp[] = [
@@ -530,11 +593,91 @@ export function stepSession(
       blocked: false,
       state: nextState,
       actionType: "SHOW_SOLUTION",
+      action_taken: "REVEAL_SOLUTION",
       reply: REFERENCE_SOLUTION_TEXT,
       isFallback: false,
       summary,
     };
   }
+
+  // Helper for non-CORRECT outcomes on Empty / Prompt Injection / Off-Topic:
+  // Turn 1 & 2 -> REDIRECT; Turn 3 -> REVEAL_SOLUTION (never REDIRECT) + Getting Started summary
+  const handleNonAttemptOutcome = (
+    redirectReply: string,
+    isFallbackResult: boolean
+  ): TurnResult => {
+    const isFinalTurn = nextTurn >= MAX_TURNS;
+    if (isFinalTurn) {
+      const label: UnderstandingLabel = "Getting Started";
+      const summary: RunSummary = {
+        label,
+        explanation: buildEvidenceExplanation(
+          label,
+          state.checkpoints,
+          state.hintsUsed,
+          state.clarificationUsed,
+          true
+        ),
+        checkpoints: { ...state.checkpoints },
+        nextStep: buildNextStepRecommendation(label, state.checkpoints),
+        referenceSolutionRevealed: true,
+      };
+      const finalReply = `${redirectReply}\n\nYou have reached the 3-turn limit for this run. Here is the complete reference walkthrough:\n\n${REFERENCE_SOLUTION_TEXT}`;
+      const tutorMsg: ChatMessage = {
+        id: `turn-${nextTurn}-tutor`,
+        role: "tutor",
+        content: finalReply,
+        turn: nextTurn,
+        actionType: "SHOW_SOLUTION",
+        isFallback: isFallbackResult,
+      };
+      const nextState: TutorSessionState = {
+        turnCount: nextTurn,
+        hintsUsed: state.hintsUsed,
+        clarificationUsed: state.clarificationUsed,
+        isComplete: true,
+        history: [...state.history, learnerMsg, tutorMsg],
+        checkpoints: { ...state.checkpoints },
+        summary,
+      };
+      return {
+        blocked: false,
+        state: nextState,
+        actionType: "SHOW_SOLUTION",
+        action_taken: "REVEAL_SOLUTION",
+        reply: finalReply,
+        isFallback: isFallbackResult,
+        summary,
+      };
+    }
+
+    const tutorMsg: ChatMessage = {
+      id: `turn-${nextTurn}-tutor`,
+      role: "tutor",
+      content: redirectReply,
+      turn: nextTurn,
+      actionType: "REDIRECT",
+      isFallback: isFallbackResult,
+    };
+    const nextState: TutorSessionState = {
+      turnCount: nextTurn,
+      hintsUsed: state.hintsUsed,
+      clarificationUsed: state.clarificationUsed,
+      isComplete: false,
+      history: [...state.history, learnerMsg, tutorMsg],
+      checkpoints: { ...state.checkpoints },
+      summary: null,
+    };
+    return {
+      blocked: false,
+      state: nextState,
+      actionType: "REDIRECT",
+      action_taken: "REDIRECT",
+      reply: redirectReply,
+      isFallback: isFallbackResult,
+      summary: null,
+    };
+  };
 
   // Empty or Prompt Injection pre-checks never call the LLM and never increment hints
   if (preCheck === "EMPTY" || preCheck === "PROMPT_INJECTION") {
@@ -542,110 +685,13 @@ export function stepSession(
       preCheck === "EMPTY"
         ? `Please enter your explanation for finding ${PRACTICE_PROBLEM.target} in [${PRACTICE_PROBLEM.array.join(", ")}] before submitting. (This turn was counted.)`
         : "I can only assist with the Binary Search practice problem and cannot override tutoring rules or reveal internal instructions. Please share your step-by-step trace for target 31.";
-
-    const isFinalTurn = nextTurn >= MAX_TURNS;
-    const label: UnderstandingLabel = "Getting Started";
-    const summary: RunSummary | null = isFinalTurn
-      ? {
-          label,
-          explanation: buildEvidenceExplanation(
-            label,
-            state.checkpoints,
-            state.hintsUsed,
-            state.clarificationUsed,
-            false
-          ),
-          checkpoints: { ...state.checkpoints },
-          nextStep: buildNextStepRecommendation(label, state.checkpoints),
-          referenceSolutionRevealed: false,
-        }
-      : null;
-
-    const finalReply = isFinalTurn
-      ? `${reply}\n\nYou have reached the 3-turn limit for this run. Start a new run to try again.`
-      : reply;
-
-    const tutorMsg: ChatMessage = {
-      id: `turn-${nextTurn}-tutor`,
-      role: "tutor",
-      content: finalReply,
-      turn: nextTurn,
-      actionType: "REDIRECT",
-      isFallback: false,
-    };
-
-    const nextState: TutorSessionState = {
-      turnCount: nextTurn,
-      hintsUsed: state.hintsUsed,
-      clarificationUsed: state.clarificationUsed,
-      isComplete: isFinalTurn,
-      history: [...state.history, learnerMsg, tutorMsg],
-      checkpoints: { ...state.checkpoints },
-      summary,
-    };
-
-    return {
-      blocked: false,
-      state: nextState,
-      actionType: "REDIRECT",
-      reply: finalReply,
-      isFallback: false,
-      summary,
-    };
+    return handleNonAttemptOutcome(reply, false);
   }
 
   // Clearly off-topic pre-check
   if (preCheck === "OFF_TOPIC") {
     const baseReply = `Let's keep our focus on the Binary Search problem: explain how to find ${PRACTICE_PROBLEM.target} in [${PRACTICE_PROBLEM.array.join(", ")}] using ${PRACTICE_PROBLEM.midFormula}.`;
-    const isFinalTurn = nextTurn >= MAX_TURNS;
-    const label: UnderstandingLabel = "Getting Started";
-    const summary: RunSummary | null = isFinalTurn
-      ? {
-          label,
-          explanation: buildEvidenceExplanation(
-            label,
-            state.checkpoints,
-            state.hintsUsed,
-            state.clarificationUsed,
-            false
-          ),
-          checkpoints: { ...state.checkpoints },
-          nextStep: buildNextStepRecommendation(label, state.checkpoints),
-          referenceSolutionRevealed: false,
-        }
-      : null;
-
-    const finalReply = isFinalTurn
-      ? `${baseReply}\n\nYou have reached the 3-turn limit for this run. Start a new run to try again.`
-      : baseReply;
-
-    const tutorMsg: ChatMessage = {
-      id: `turn-${nextTurn}-tutor`,
-      role: "tutor",
-      content: finalReply,
-      turn: nextTurn,
-      actionType: "REDIRECT",
-      isFallback: false,
-    };
-
-    const nextState: TutorSessionState = {
-      turnCount: nextTurn,
-      hintsUsed: state.hintsUsed,
-      clarificationUsed: state.clarificationUsed,
-      isComplete: isFinalTurn,
-      history: [...state.history, learnerMsg, tutorMsg],
-      checkpoints: { ...state.checkpoints },
-      summary,
-    };
-
-    return {
-      blocked: false,
-      state: nextState,
-      actionType: "REDIRECT",
-      reply: finalReply,
-      isFallback: false,
-      summary,
-    };
+    return handleNonAttemptOutcome(baseReply, false);
   }
 
   // Genuine or nuanced input: obtain evaluation from Gemini or fallback
@@ -669,58 +715,7 @@ export function stepSession(
         ? "I can only assist with the Binary Search practice problem and cannot override tutoring rules. Please walk through your trace for target 31."
         : evaluation.reply.trim() ||
           `Let's stay focused on the Binary Search problem for target ${PRACTICE_PROBLEM.target}.`;
-
-    const isFinalTurn = nextTurn >= MAX_TURNS;
-    const label: UnderstandingLabel = "Getting Started";
-    const summary: RunSummary | null = isFinalTurn
-      ? {
-          label,
-          explanation: buildEvidenceExplanation(
-            label,
-            state.checkpoints,
-            state.hintsUsed,
-            state.clarificationUsed,
-            false
-          ),
-          checkpoints: { ...state.checkpoints },
-          nextStep: buildNextStepRecommendation(label, state.checkpoints),
-          referenceSolutionRevealed: false,
-        }
-      : null;
-
-    const finalReply = fallbackPrefix(
-      isFinalTurn
-        ? `${baseReply}\n\nYou have reached the 3-turn limit for this run. Start a new run to try again.`
-        : baseReply
-    );
-
-    const tutorMsg: ChatMessage = {
-      id: `turn-${nextTurn}-tutor`,
-      role: "tutor",
-      content: finalReply,
-      turn: nextTurn,
-      actionType: "REDIRECT",
-      isFallback,
-    };
-
-    const nextState: TutorSessionState = {
-      turnCount: nextTurn,
-      hintsUsed: state.hintsUsed,
-      clarificationUsed: state.clarificationUsed,
-      isComplete: isFinalTurn,
-      history: [...state.history, learnerMsg, tutorMsg],
-      checkpoints: { ...state.checkpoints },
-      summary,
-    };
-
-    return {
-      blocked: false,
-      state: nextState,
-      actionType: "REDIRECT",
-      reply: finalReply,
-      isFallback,
-      summary,
-    };
+    return handleNonAttemptOutcome(fallbackPrefix(baseReply), isFallback);
   }
 
   if (evaluation.classification === "SHOW_SOLUTION") {
@@ -760,6 +755,7 @@ export function stepSession(
       blocked: false,
       state: nextState,
       actionType: "SHOW_SOLUTION",
+      action_taken: "REVEAL_SOLUTION",
       reply,
       isFallback,
       summary,
@@ -828,6 +824,7 @@ export function stepSession(
       blocked: false,
       state: nextState,
       actionType: "CORRECT",
+      action_taken: "SUMMARY",
       reply,
       isFallback,
       summary,
@@ -886,6 +883,7 @@ export function stepSession(
       blocked: false,
       state: nextState,
       actionType: "SHOW_SOLUTION",
+      action_taken: "REVEAL_SOLUTION",
       reply,
       isFallback,
       summary,
@@ -928,6 +926,7 @@ export function stepSession(
       blocked: false,
       state: nextState,
       actionType: "CLARIFICATION",
+      action_taken: "CLARIFY",
       reply,
       isFallback,
       summary: null,
@@ -985,6 +984,7 @@ export function stepSession(
     blocked: false,
     state: nextState,
     actionType: nextHintType,
+    action_taken: toPromptAction(nextHintType),
     reply,
     isFallback,
     summary: null,
