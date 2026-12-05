@@ -1,0 +1,61 @@
+:root {
+  --bg-page: #fafafa;
+  --bg-surface: #ffffff;
+  --border-hairline: #e5e7eb;
+  --text-primary: #111827;
+  --text-secondary: #4b5563;
+  --accent-indigo: #1e3a8a;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-page);
+  color: var(--text-primary);
+  font-family: var(--font-inter), -apple-system, BlinkMacSystemFont, "Segoe UI",
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.mono {
+  font-family: var(--font-jetbrains-mono), ui-monospace, SFMono-Regular, Menlo,
+    monospace;
+}
+
+.split-shell {
+  max-width: 1360px;
+  margin: 0 auto;
+  padding: 20px 24px 32px;
+}
+
+.split-grid {
+  display: grid;
+  grid-template-columns: 42% minmax(0, 58%);
+  gap: 24px;
+  align-items: start;
+}
+
+.problem-sticky {
+  position: sticky;
+  top: 20px;
+}
+
+@media (max-width: 960px) {
+  .split-shell {
+    padding: 14px 16px 24px;
+  }
+
+  .split-grid {
+    grid-template-columns: 1fr;
+    gap: 16px;
+  }
+
+  .problem-sticky {
+    position: static;
+  }
+}
